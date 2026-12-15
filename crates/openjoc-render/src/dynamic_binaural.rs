@@ -626,131 +626,280 @@ impl DynamicBinauralRenderer {
     ) -> Result<(), RenderError> {
         left.fill(0.0);
         right.fill(0.0);
-        for offset in 0..left.len() {
-            if blocks.is_some() && self.lifecycle == DynamicLifecycle::Active {
+        let block_length = left.len();
+        let Some(blocks) = blocks else {
+            for offset in 0..block_length {
+                let transitioning = self.transition_progress.is_some();
+                let mut old_left = 0.0;
+                let mut old_right = 0.0;
+                let mut new_left = 0.0;
+                let mut new_right = 0.0;
+                for (source_index, source) in self.sources.iter().enumerate() {
+                    if offset >= source.tail_remaining {
+                        continue;
+                    }
+                    let current_pair = self.current_kernels[source_index].pair();
+                    let history_len = source.history.len();
+                    let cur_lt = current_pair.left_taps();
+                    let cur_rt = current_pair.right_taps();
+                    for tap_index in (offset + 1)..cur_lt.len() {
+                        let input = source.history[history_len - (tap_index - offset)];
+                        old_left += input * cur_lt[tap_index];
+                        old_right += input * cur_rt[tap_index];
+                    }
+                    if transitioning {
+                        let target_pair = self.target_kernels[source_index].pair();
+                        let tgt_lt = target_pair.left_taps();
+                        let tgt_rt = target_pair.right_taps();
+                        for tap_index in (offset + 1)..tgt_lt.len() {
+                            let input = source.history[history_len - (tap_index - offset)];
+                            new_left += input * tgt_lt[tap_index];
+                            new_right += input * tgt_rt[tap_index];
+                        }
+                    }
+                }
+                if transitioning {
+                    let progress = self.transition_progress.unwrap_or(0);
+                    let alpha = ((progress + 1) as f64 / self.transition_samples as f64).min(1.0);
+                    let old_weight = 1.0 - alpha;
+                    left[offset] = old_left * old_weight + new_left * alpha;
+                    right[offset] = old_right * old_weight + new_right * alpha;
+                } else {
+                    left[offset] = old_left;
+                    right[offset] = old_right;
+                }
+                if !left[offset].is_finite() {
+                    return self.numeric_failure(left, right, crate::OutputChannel::Left, offset);
+                }
+                if !right[offset].is_finite() {
+                    return self.numeric_failure(left, right, crate::OutputChannel::Right, offset);
+                }
+                if transitioning {
+                    let progress = self.transition_progress.unwrap_or(0) + 1;
+                    if progress >= self.transition_samples {
+                        self.finish_transition();
+                    } else {
+                        self.transition_progress = Some(progress);
+                    }
+                }
+            }
+            for source in &mut self.sources {
+                let history_len = source.history.len();
+                if block_length >= history_len {
+                    source.history.fill(0.0);
+                } else if !source.history.is_empty() {
+                    source.history.copy_within(block_length.., 0);
+                    source.history[history_len - block_length..].fill(0.0);
+                }
+            }
+            self.logical_sample_count = self
+                .logical_sample_count
+                .checked_add(block_length as u64)
+                .ok_or(RenderError::SampleIndexOverflow)?;
+            return Ok(());
+        };
+
+        let mut block_slices: [&[f64]; MAX_DYNAMIC_BINAURAL_SOURCES] =
+            [&[]; MAX_DYNAMIC_BINAURAL_SOURCES];
+        for (source_index, source) in self.sources.iter().enumerate() {
+            let block = blocks
+                .iter()
+                .find(|block| block.id() == source.id)
+                .ok_or(RenderError::MissingBinauralSource { id: source.id })?;
+            block_slices[source_index] = block.samples();
+        }
+
+        let mut pos = 0;
+        while pos < block_length {
+            if self.lifecycle == DynamicLifecycle::Active {
                 let logical_start = self
                     .logical_sample_count
-                    .checked_add(offset as u64)
+                    .checked_add(pos as u64)
                     .ok_or(RenderError::SampleIndexOverflow)?;
                 self.begin_target_if_ready(logical_start);
-            } else if blocks.is_some()
-                && self.lifecycle == DynamicLifecycle::ReconstructionTail
+            } else if self.lifecycle == DynamicLifecycle::ReconstructionTail
                 && self.last_applied_update.is_none()
             {
                 let logical_start = self
                     .logical_sample_count
-                    .checked_add(offset as u64)
+                    .checked_add(pos as u64)
                     .ok_or(RenderError::SampleIndexOverflow)?;
                 self.last_applied_update = Some(AppliedBinauralUpdate {
                     sequence: self.current_sequence,
                     logical_start_sample: logical_start,
                 });
             }
-            let transitioning = self.transition_progress.is_some();
-            let mut old_left = 0.0;
-            let mut old_right = 0.0;
-            let mut new_left = 0.0;
-            let mut new_right = 0.0;
-            for (source_index, source) in self.sources.iter().enumerate() {
-                if blocks.is_none() && offset >= source.tail_remaining {
-                    continue;
-                }
-                let input_block =
-                    blocks.and_then(|blocks| blocks.iter().find(|block| block.id() == source.id));
-                let current_pair = self.current_kernels[source_index].pair();
-                let target_pair = transitioning.then(|| self.target_kernels[source_index].pair());
-                let history_len = source.history.len();
-                for tap_index in 0..current_pair.tap_count() {
-                    let input = if blocks.is_some() && tap_index <= offset {
-                        input_block.map_or(0.0, |block| {
-                            block.samples()[offset - tap_index] * source.gain
-                        })
-                    } else if tap_index <= offset {
-                        0.0
-                    } else {
-                        source.history[history_len - (tap_index - offset)]
-                    };
-                    old_left += input * current_pair.left_taps()[tap_index];
-                    old_right += input * current_pair.right_taps()[tap_index];
-                }
-                if let Some(target_pair) = target_pair {
-                    for tap_index in 0..target_pair.tap_count() {
-                        let input = if blocks.is_some() && tap_index <= offset {
-                            input_block.map_or(0.0, |block| {
-                                block.samples()[offset - tap_index] * source.gain
-                            })
-                        } else if tap_index <= offset {
-                            0.0
-                        } else {
-                            source.history[history_len - (tap_index - offset)]
-                        };
-                        new_left += input * target_pair.left_taps()[tap_index];
-                        new_right += input * target_pair.right_taps()[tap_index];
+
+            if let Some(progress_start) = self.transition_progress {
+                let rem = self.transition_samples.saturating_sub(progress_start);
+                let seg_end = (pos + rem).min(block_length);
+                for offset in pos..seg_end {
+                    let mut old_left = 0.0;
+                    let mut old_right = 0.0;
+                    let mut new_left = 0.0;
+                    let mut new_right = 0.0;
+                    for (source_index, source) in self.sources.iter().enumerate() {
+                        let samples = block_slices[source_index];
+                        let gain = source.gain;
+                        let history = &source.history;
+                        let history_len = history.len();
+
+                        let cur_pair = self.current_kernels[source_index].pair();
+                        let cur_lt = cur_pair.left_taps();
+                        let cur_rt = cur_pair.right_taps();
+                        let cur_len = cur_lt.len();
+                        let cur_split = cur_len.min(offset + 1);
+                        for tap_index in 0..cur_split {
+                            let input = samples[offset - tap_index] * gain;
+                            old_left += input * cur_lt[tap_index];
+                            old_right += input * cur_rt[tap_index];
+                        }
+                        for tap_index in cur_split..cur_len {
+                            let input = history[history_len - (tap_index - offset)];
+                            old_left += input * cur_lt[tap_index];
+                            old_right += input * cur_rt[tap_index];
+                        }
+
+                        let tgt_pair = self.target_kernels[source_index].pair();
+                        let tgt_lt = tgt_pair.left_taps();
+                        let tgt_rt = tgt_pair.right_taps();
+                        let tgt_len = tgt_lt.len();
+                        let tgt_split = tgt_len.min(offset + 1);
+                        for tap_index in 0..tgt_split {
+                            let input = samples[offset - tap_index] * gain;
+                            new_left += input * tgt_lt[tap_index];
+                            new_right += input * tgt_rt[tap_index];
+                        }
+                        for tap_index in tgt_split..tgt_len {
+                            let input = history[history_len - (tap_index - offset)];
+                            new_left += input * tgt_lt[tap_index];
+                            new_right += input * tgt_rt[tap_index];
+                        }
                     }
-                }
-            }
-            if transitioning {
-                let progress = self.transition_progress.unwrap_or(0);
-                let alpha = ((progress + 1) as f64 / self.transition_samples as f64).min(1.0);
-                let old_weight = 1.0 - alpha;
-                left[offset] = old_left * old_weight + new_left * alpha;
-                right[offset] = old_right * old_weight + new_right * alpha;
-            } else {
-                left[offset] = old_left;
-                right[offset] = old_right;
-            }
-            if !left[offset].is_finite() {
-                return self.numeric_failure(left, right, crate::OutputChannel::Left, offset);
-            }
-            if !right[offset].is_finite() {
-                return self.numeric_failure(left, right, crate::OutputChannel::Right, offset);
-            }
-            if transitioning {
-                let progress = self.transition_progress.unwrap_or(0) + 1;
-                if progress >= self.transition_samples {
-                    self.finish_transition();
-                } else {
-                    self.transition_progress = Some(progress);
-                }
-            }
-        }
-        match blocks {
-            Some(blocks) => {
-                for (source_index, source) in self.sources.iter_mut().enumerate() {
-                    let block = blocks
-                        .iter()
-                        .find(|block| block.id() == source.id)
-                        .ok_or(RenderError::MissingBinauralSource { id: source.id })?;
-                    update_binaural_history(&mut source.history, block.samples(), source.gain);
-                    source.tail_remaining = self.current_kernels[source_index]
-                        .pair()
-                        .tap_count()
-                        .saturating_sub(1);
-                    if self.transition_progress.is_some() {
-                        source.tail_remaining = source.tail_remaining.max(
-                            self.target_kernels[source_index]
-                                .pair()
-                                .tap_count()
-                                .saturating_sub(1),
+                    let progress = progress_start + (offset - pos);
+                    let alpha = ((progress + 1) as f64 / self.transition_samples as f64).min(1.0);
+                    let old_weight = 1.0 - alpha;
+                    left[offset] = old_left * old_weight + new_left * alpha;
+                    right[offset] = old_right * old_weight + new_right * alpha;
+                    if !left[offset].is_finite() {
+                        return self.numeric_failure(
+                            left,
+                            right,
+                            crate::OutputChannel::Left,
+                            offset,
+                        );
+                    }
+                    if !right[offset].is_finite() {
+                        return self.numeric_failure(
+                            left,
+                            right,
+                            crate::OutputChannel::Right,
+                            offset,
                         );
                     }
                 }
-            }
-            None => {
-                for source in &mut self.sources {
-                    let history_len = source.history.len();
-                    if left.len() >= history_len {
-                        source.history.fill(0.0);
-                    } else if !source.history.is_empty() {
-                        source.history.copy_within(left.len().., 0);
-                        source.history[history_len - left.len()..].fill(0.0);
-                    }
+                let next_progress = progress_start + (seg_end - pos);
+                if next_progress >= self.transition_samples {
+                    self.finish_transition();
+                } else {
+                    self.transition_progress = Some(next_progress);
                 }
+                pos = seg_end;
+            } else {
+                let steady_result: Result<(), (crate::OutputChannel, usize)> = (|| {
+                    for source_index in 0..self.sources.len() {
+                        let samples = block_slices[source_index];
+                        let gain = self.sources[source_index].gain;
+                        let history = &self.sources[source_index].history;
+                        let history_len = history.len();
+                        let cur_pair = self.current_kernels[source_index].pair();
+                        let left_taps = cur_pair.left_taps();
+                        let right_taps = cur_pair.right_taps();
+                        let tap_count = left_taps.len();
+                        let interior_start = pos.max(tap_count - 1).min(block_length);
+
+                        for offset in pos..interior_start {
+                            let mut left_acc = left[offset];
+                            let mut right_acc = right[offset];
+                            let current_taps = tap_count.min(offset + 1);
+                            for tap_index in 0..current_taps {
+                                let input = samples[offset - tap_index] * gain;
+                                left_acc += input * left_taps[tap_index];
+                                right_acc += input * right_taps[tap_index];
+                            }
+                            for tap_index in current_taps..tap_count {
+                                let input = history[history_len - (tap_index - offset)];
+                                left_acc += input * left_taps[tap_index];
+                                right_acc += input * right_taps[tap_index];
+                            }
+                            left[offset] = left_acc;
+                            right[offset] = right_acc;
+                            if !left[offset].is_finite() {
+                                return Err((crate::OutputChannel::Left, offset));
+                            }
+                            if !right[offset].is_finite() {
+                                return Err((crate::OutputChannel::Right, offset));
+                            }
+                        }
+
+                        let mut next_offset = interior_start;
+                        if block_length - interior_start >= 4 {
+                            next_offset = crate::direct_fir::accumulate_interior(
+                                left_taps,
+                                right_taps,
+                                gain,
+                                samples,
+                                left,
+                                right,
+                                interior_start,
+                            )?;
+                        }
+
+                        for offset in next_offset..block_length {
+                            let mut left_acc = left[offset];
+                            let mut right_acc = right[offset];
+                            for tap_index in 0..tap_count {
+                                let input = samples[offset - tap_index] * gain;
+                                left_acc += input * left_taps[tap_index];
+                                right_acc += input * right_taps[tap_index];
+                            }
+                            left[offset] = left_acc;
+                            right[offset] = right_acc;
+                            if !left[offset].is_finite() {
+                                return Err((crate::OutputChannel::Left, offset));
+                            }
+                            if !right[offset].is_finite() {
+                                return Err((crate::OutputChannel::Right, offset));
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err((channel, sample_index)) = steady_result {
+                    return self.numeric_failure(left, right, channel, sample_index);
+                }
+                pos = block_length;
+            }
+        }
+
+        for (source_index, source) in self.sources.iter_mut().enumerate() {
+            update_binaural_history(&mut source.history, block_slices[source_index], source.gain);
+            source.tail_remaining = self.current_kernels[source_index]
+                .pair()
+                .tap_count()
+                .saturating_sub(1);
+            if self.transition_progress.is_some() {
+                source.tail_remaining = source.tail_remaining.max(
+                    self.target_kernels[source_index]
+                        .pair()
+                        .tap_count()
+                        .saturating_sub(1),
+                );
             }
         }
         self.logical_sample_count = self
             .logical_sample_count
-            .checked_add(left.len() as u64)
+            .checked_add(block_length as u64)
             .ok_or(RenderError::SampleIndexOverflow)?;
         Ok(())
     }

@@ -1336,7 +1336,9 @@ impl BinauralRenderer {
             while offset < block_length {
                 if ACCELERATE && offset == history_len && block_length - offset >= 4 {
                     offset = match direct_fir::accumulate_interior(
-                        source,
+                        &source.left_taps,
+                        &source.right_taps,
+                        source.definition.gain,
                         block.samples,
                         left,
                         right,

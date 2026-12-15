@@ -4,12 +4,12 @@
 //! sources' accumulated output. Tap order and gain/multiply/add rounding stay
 //! identical to the scalar loop. History, prefix, and remainder stay scalar.
 
-use crate::{BinauralRegisteredSource, OutputChannel};
+use crate::OutputChannel;
 
-/// Advances over complete SIMD groups, or leaves `offset` unchanged when this
-/// machine has no supported accelerator. Errors retain sample-then-ear order.
 pub(crate) fn accumulate_interior(
-    source: &BinauralRegisteredSource,
+    left_taps: &[f64],
+    right_taps: &[f64],
+    gain: f64,
     samples: &[f64],
     left: &mut [f64],
     right: &mut [f64],
@@ -17,79 +17,166 @@ pub(crate) fn accumulate_interior(
 ) -> Result<usize, (OutputChannel, usize)> {
     #[cfg(target_arch = "aarch64")]
     if samples.len() - offset >= 4 {
-        return accumulate_aarch64_unrolled(source, samples, left, right, offset);
+        #[allow(unsafe_code)]
+        return unsafe {
+            accumulate_aarch64_neon(left_taps, right_taps, gain, samples, left, right, offset)
+        };
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if samples.len() - offset >= 4 && std::is_x86_feature_detected!("avx") {
-        // SAFETY: AVX and OS support were detected above. The helper checks all
-        // slice/bounds invariants before its first raw-pointer operation.
         #[allow(unsafe_code)]
-        return unsafe { accumulate_avx(source, samples, left, right, offset) };
+        return unsafe {
+            accumulate_avx(left_taps, right_taps, gain, samples, left, right, offset)
+        };
     }
-    // Other architectures retain the original scalar implementation.
-    let _ = (source, samples, left, right);
+    let _ = (left_taps, right_taps, gain, samples, left, right);
     Ok(offset)
 }
 
-// Keep the four output samples independent while exposing enough instruction
-// level parallelism for AArch64 without changing the arithmetic graph. Each
-// lane starts from its existing accumulator and visits every tap in ascending
-// order; gain multiplication, tap multiplication, and addition remain
-// separate operations. This is deliberately safe Rust; non-AArch64 targets
-// retain the existing scalar fallback.
 #[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code, unused_unsafe)]
 #[inline(never)]
-fn accumulate_aarch64_unrolled(
-    source: &BinauralRegisteredSource,
+unsafe fn accumulate_aarch64_neon(
+    left_taps: &[f64],
+    right_taps: &[f64],
+    gain: f64,
     samples: &[f64],
     left: &mut [f64],
     right: &mut [f64],
     mut offset: usize,
 ) -> Result<usize, (OutputChannel, usize)> {
-    let tap_count = source.left_taps.len();
+    use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64};
+
+    let tap_count = left_taps.len();
     assert!(tap_count > 0);
-    assert_eq!(tap_count, source.right_taps.len());
+    assert_eq!(tap_count, right_taps.len());
     assert_eq!(samples.len(), left.len());
     assert_eq!(samples.len(), right.len());
     assert!(offset >= tap_count - 1 && offset <= samples.len());
-    let gain = source.definition.gain;
-    while samples.len() - offset >= 4 {
-        let mut left_0 = left[offset];
-        let mut right_0 = right[offset];
-        let mut left_1 = left[offset + 1];
-        let mut right_1 = right[offset + 1];
-        let mut left_2 = left[offset + 2];
-        let mut right_2 = right[offset + 2];
-        let mut left_3 = left[offset + 3];
-        let mut right_3 = right[offset + 3];
-        for tap_index in 0..tap_count {
-            let left_tap = source.left_taps[tap_index];
-            let right_tap = source.right_taps[tap_index];
 
-            let input_0 = samples[offset - tap_index] * gain;
-            left_0 += input_0 * left_tap;
-            right_0 += input_0 * right_tap;
+    let unity_gain = gain == 1.0;
+    let gain_v = unsafe { vdupq_n_f64(gain) };
+    let samples_ptr = samples.as_ptr();
+    let lt_ptr = left_taps.as_ptr();
+    let rt_ptr = right_taps.as_ptr();
 
-            let input_1 = samples[offset - tap_index + 1] * gain;
-            left_1 += input_1 * left_tap;
-            right_1 += input_1 * right_tap;
+    while samples.len() - offset >= 8 {
+        unsafe {
+            let lp = left.as_mut_ptr().add(offset);
+            let rp = right.as_mut_ptr().add(offset);
+            let mut l0 = vld1q_f64(lp);
+            let mut l1 = vld1q_f64(lp.add(2));
+            let mut l2 = vld1q_f64(lp.add(4));
+            let mut l3 = vld1q_f64(lp.add(6));
+            let mut r0 = vld1q_f64(rp);
+            let mut r1 = vld1q_f64(rp.add(2));
+            let mut r2 = vld1q_f64(rp.add(4));
+            let mut r3 = vld1q_f64(rp.add(6));
 
-            let input_2 = samples[offset - tap_index + 2] * gain;
-            left_2 += input_2 * left_tap;
-            right_2 += input_2 * right_tap;
+            if unity_gain {
+                for tap_index in 0..tap_count {
+                    let base = samples_ptr.add(offset - tap_index);
+                    let lt = vdupq_n_f64(*lt_ptr.add(tap_index));
+                    let rt = vdupq_n_f64(*rt_ptr.add(tap_index));
+                    let in0 = vld1q_f64(base);
+                    let in1 = vld1q_f64(base.add(2));
+                    let in2 = vld1q_f64(base.add(4));
+                    let in3 = vld1q_f64(base.add(6));
 
-            let input_3 = samples[offset - tap_index + 3] * gain;
-            left_3 += input_3 * left_tap;
-            right_3 += input_3 * right_tap;
+                    l0 = vaddq_f64(l0, vmulq_f64(in0, lt));
+                    r0 = vaddq_f64(r0, vmulq_f64(in0, rt));
+                    l1 = vaddq_f64(l1, vmulq_f64(in1, lt));
+                    r1 = vaddq_f64(r1, vmulq_f64(in1, rt));
+                    l2 = vaddq_f64(l2, vmulq_f64(in2, lt));
+                    r2 = vaddq_f64(r2, vmulq_f64(in2, rt));
+                    l3 = vaddq_f64(l3, vmulq_f64(in3, lt));
+                    r3 = vaddq_f64(r3, vmulq_f64(in3, rt));
+                }
+            } else {
+                for tap_index in 0..tap_count {
+                    let base = samples_ptr.add(offset - tap_index);
+                    let lt = vdupq_n_f64(*lt_ptr.add(tap_index));
+                    let rt = vdupq_n_f64(*rt_ptr.add(tap_index));
+                    let in0 = vmulq_f64(vld1q_f64(base), gain_v);
+                    let in1 = vmulq_f64(vld1q_f64(base.add(2)), gain_v);
+                    let in2 = vmulq_f64(vld1q_f64(base.add(4)), gain_v);
+                    let in3 = vmulq_f64(vld1q_f64(base.add(6)), gain_v);
+
+                    l0 = vaddq_f64(l0, vmulq_f64(in0, lt));
+                    r0 = vaddq_f64(r0, vmulq_f64(in0, rt));
+                    l1 = vaddq_f64(l1, vmulq_f64(in1, lt));
+                    r1 = vaddq_f64(r1, vmulq_f64(in1, rt));
+                    l2 = vaddq_f64(l2, vmulq_f64(in2, lt));
+                    r2 = vaddq_f64(r2, vmulq_f64(in2, rt));
+                    l3 = vaddq_f64(l3, vmulq_f64(in3, lt));
+                    r3 = vaddq_f64(r3, vmulq_f64(in3, rt));
+                }
+            }
+
+            vst1q_f64(lp, l0);
+            vst1q_f64(lp.add(2), l1);
+            vst1q_f64(lp.add(4), l2);
+            vst1q_f64(lp.add(6), l3);
+            vst1q_f64(rp, r0);
+            vst1q_f64(rp.add(2), r1);
+            vst1q_f64(rp.add(4), r2);
+            vst1q_f64(rp.add(6), r3);
         }
-        left[offset] = left_0;
-        right[offset] = right_0;
-        left[offset + 1] = left_1;
-        right[offset + 1] = right_1;
-        left[offset + 2] = left_2;
-        right[offset + 2] = right_2;
-        left[offset + 3] = left_3;
-        right[offset + 3] = right_3;
+
+        for lane in 0..8 {
+            if !left[offset + lane].is_finite() {
+                return Err((OutputChannel::Left, offset + lane));
+            }
+            if !right[offset + lane].is_finite() {
+                return Err((OutputChannel::Right, offset + lane));
+            }
+        }
+        offset += 8;
+    }
+
+    while samples.len() - offset >= 4 {
+        unsafe {
+            let lp = left.as_mut_ptr().add(offset);
+            let rp = right.as_mut_ptr().add(offset);
+            let mut l0 = vld1q_f64(lp);
+            let mut l1 = vld1q_f64(lp.add(2));
+            let mut r0 = vld1q_f64(rp);
+            let mut r1 = vld1q_f64(rp.add(2));
+
+            if unity_gain {
+                for tap_index in 0..tap_count {
+                    let base = samples_ptr.add(offset - tap_index);
+                    let lt = vdupq_n_f64(*lt_ptr.add(tap_index));
+                    let rt = vdupq_n_f64(*rt_ptr.add(tap_index));
+                    let in0 = vld1q_f64(base);
+                    let in1 = vld1q_f64(base.add(2));
+
+                    l0 = vaddq_f64(l0, vmulq_f64(in0, lt));
+                    r0 = vaddq_f64(r0, vmulq_f64(in0, rt));
+                    l1 = vaddq_f64(l1, vmulq_f64(in1, lt));
+                    r1 = vaddq_f64(r1, vmulq_f64(in1, rt));
+                }
+            } else {
+                for tap_index in 0..tap_count {
+                    let base = samples_ptr.add(offset - tap_index);
+                    let lt = vdupq_n_f64(*lt_ptr.add(tap_index));
+                    let rt = vdupq_n_f64(*rt_ptr.add(tap_index));
+                    let in0 = vmulq_f64(vld1q_f64(base), gain_v);
+                    let in1 = vmulq_f64(vld1q_f64(base.add(2)), gain_v);
+
+                    l0 = vaddq_f64(l0, vmulq_f64(in0, lt));
+                    r0 = vaddq_f64(r0, vmulq_f64(in0, rt));
+                    l1 = vaddq_f64(l1, vmulq_f64(in1, lt));
+                    r1 = vaddq_f64(r1, vmulq_f64(in1, rt));
+                }
+            }
+
+            vst1q_f64(lp, l0);
+            vst1q_f64(lp.add(2), l1);
+            vst1q_f64(rp, r0);
+            vst1q_f64(rp.add(2), r1);
+        }
+
         for lane in 0..4 {
             if !left[offset + lane].is_finite() {
                 return Err((OutputChannel::Left, offset + lane));
@@ -100,6 +187,7 @@ fn accumulate_aarch64_unrolled(
         }
         offset += 4;
     }
+
     Ok(offset)
 }
 
@@ -109,7 +197,9 @@ fn accumulate_aarch64_unrolled(
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx")]
 unsafe fn accumulate_avx(
-    source: &BinauralRegisteredSource,
+    left_taps: &[f64],
+    right_taps: &[f64],
+    gain: f64,
     samples: &[f64],
     left: &mut [f64],
     right: &mut [f64],
@@ -124,16 +214,14 @@ unsafe fn accumulate_avx(
         _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
     };
 
-    let tap_count = source.left_taps.len();
+    let tap_count = left_taps.len();
     assert!(tap_count > 0);
-    assert_eq!(tap_count, source.right_taps.len());
+    assert_eq!(tap_count, right_taps.len());
     assert_eq!(samples.len(), left.len());
     assert_eq!(samples.len(), right.len());
     assert!(offset >= tap_count - 1 && offset <= samples.len());
-    let gain = _mm256_set1_pd(source.definition.gain);
+    let gain_v = _mm256_set1_pd(gain);
     while samples.len() - offset >= 4 {
-        // SAFETY: offset + 3 < every output length. loadu/storeu accept any
-        // alignment; the distinct mutable slices cannot alias each other/input.
         let (mut left_acc, mut right_acc) = unsafe {
             (
                 _mm256_loadu_pd(left.as_ptr().add(offset)),
@@ -141,17 +229,15 @@ unsafe fn accumulate_avx(
             )
         };
         for tap_index in 0..tap_count {
-            // SAFETY: offset >= tap_count - 1 >= tap_index, and the last
-            // loaded lane is offset - tap_index + 3 <= offset + 3 < len.
             let input = unsafe { _mm256_loadu_pd(samples.as_ptr().add(offset - tap_index)) };
-            let input = _mm256_mul_pd(input, gain);
+            let input = _mm256_mul_pd(input, gain_v);
             left_acc = _mm256_add_pd(
                 left_acc,
-                _mm256_mul_pd(input, _mm256_set1_pd(source.left_taps[tap_index])),
+                _mm256_mul_pd(input, _mm256_set1_pd(left_taps[tap_index])),
             );
             right_acc = _mm256_add_pd(
                 right_acc,
-                _mm256_mul_pd(input, _mm256_set1_pd(source.right_taps[tap_index])),
+                _mm256_mul_pd(input, _mm256_set1_pd(right_taps[tap_index])),
             );
         }
         // SAFETY: the same four in-bounds output elements loaded above.
