@@ -1299,6 +1299,11 @@ fn validate_and_build(
     })?;
 
     let delays = read_delays(file, measurements, receivers, limits)?;
+    let hdf5_ir = if ir.hdf5_dataset.is_some() {
+        Some(file.values(ir)?)
+    } else {
+        None
+    };
     let mut entries: Vec<HrirEntry> = Vec::with_capacity(measurements);
     let mut max_expanded_taps = 0usize;
     let mut expanded_total = 0usize;
@@ -1330,16 +1335,29 @@ fn validate_and_build(
         }
         let mut left = vec![0.0; pair_len];
         let mut right = vec![0.0; pair_len];
-        file.copy_values_into(
-            ir,
-            (measurement * receivers + left_receiver) * taps,
-            &mut left[left_delay..left_len],
-        )?;
-        file.copy_values_into(
-            ir,
-            (measurement * receivers + right_receiver) * taps,
-            &mut right[right_delay..right_len],
-        )?;
+        let left_offset = (measurement * receivers + left_receiver) * taps;
+        let right_offset = (measurement * receivers + right_receiver) * taps;
+        if let Some(ir_values) = hdf5_ir.as_deref() {
+            let left_end = left_offset
+                .checked_add(taps)
+                .ok_or(SofaError::ResourceLimitExceeded("variable values"))?;
+            let right_end = right_offset
+                .checked_add(taps)
+                .ok_or(SofaError::ResourceLimitExceeded("variable values"))?;
+            left[left_delay..left_len].copy_from_slice(
+                ir_values
+                    .get(left_offset..left_end)
+                    .ok_or(SofaError::TruncatedContainer)?,
+            );
+            right[right_delay..right_len].copy_from_slice(
+                ir_values
+                    .get(right_offset..right_end)
+                    .ok_or(SofaError::TruncatedContainer)?,
+            );
+        } else {
+            file.copy_values_into(ir, left_offset, &mut left[left_delay..left_len])?;
+            file.copy_values_into(ir, right_offset, &mut right[right_delay..right_len])?;
+        }
         let pair = HrirPair::new_with_delays(sample_rate, left, right, [left_delay, right_delay])
             .map_err(|_| {
             SofaError::InvalidImpulseResponse("HrirPair validation".to_string())
