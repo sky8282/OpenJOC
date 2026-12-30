@@ -754,6 +754,8 @@ impl DynamicBinauralRenderer {
                     if self.scratch_cur_left.len() < seg_len {
                         self.scratch_cur_left.resize(seg_len, 0.0);
                         self.scratch_cur_right.resize(seg_len, 0.0);
+                    }
+                    if self.scratch_tgt_left.len() < seg_len {
                         self.scratch_tgt_left.resize(seg_len, 0.0);
                         self.scratch_tgt_right.resize(seg_len, 0.0);
                     }
