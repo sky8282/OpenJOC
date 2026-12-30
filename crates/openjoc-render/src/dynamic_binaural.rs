@@ -101,6 +101,7 @@ struct DynamicSourceState {
     id: SourceId,
     gain: f64,
     history: Vec<f64>,
+    history_f32: Vec<f32>,
     tail_remaining: usize,
 }
 
@@ -139,6 +140,11 @@ pub struct DynamicBinauralRenderer {
     transition_progress: Option<usize>,
     logical_sample_count: u64,
     lifecycle: DynamicLifecycle,
+    scratch_input: Vec<f32>,
+    scratch_cur_left: Vec<f32>,
+    scratch_cur_right: Vec<f32>,
+    scratch_tgt_left: Vec<f32>,
+    scratch_tgt_right: Vec<f32>,
 }
 
 impl DynamicBinauralRenderer {
@@ -210,6 +216,7 @@ impl DynamicBinauralRenderer {
                 id: source.id,
                 gain: source.gain,
                 history: vec![0.0; history_len],
+                history_f32: vec![0.0; history_len],
                 tail_remaining: 0,
             })
             .collect();
@@ -232,6 +239,11 @@ impl DynamicBinauralRenderer {
             transition_progress: None,
             logical_sample_count: 0,
             lifecycle: DynamicLifecycle::Active,
+            scratch_input: Vec::new(),
+            scratch_cur_left: Vec::new(),
+            scratch_cur_right: Vec::new(),
+            scratch_tgt_left: Vec::new(),
+            scratch_tgt_right: Vec::new(),
         })
     }
 
@@ -588,6 +600,7 @@ impl DynamicBinauralRenderer {
         let (_, _, _, _, kernels) = initial_update.into_parts();
         for source in &mut self.sources {
             source.history.fill(0.0);
+            source.history_f32.fill(0.0);
             source.tail_remaining = 0;
         }
         let retired_current = std::mem::replace(&mut self.current_kernels, kernels);
@@ -687,9 +700,12 @@ impl DynamicBinauralRenderer {
                 let history_len = source.history.len();
                 if block_length >= history_len {
                     source.history.fill(0.0);
+                    source.history_f32.fill(0.0);
                 } else if !source.history.is_empty() {
                     source.history.copy_within(block_length.., 0);
                     source.history[history_len - block_length..].fill(0.0);
+                    source.history_f32.copy_within(block_length.., 0);
+                    source.history_f32[history_len - block_length..].fill(0.0);
                 }
             }
             self.logical_sample_count = self
@@ -733,69 +749,147 @@ impl DynamicBinauralRenderer {
             if let Some(progress_start) = self.transition_progress {
                 let rem = self.transition_samples.saturating_sub(progress_start);
                 let seg_end = (pos + rem).min(block_length);
-                for offset in pos..seg_end {
-                    let mut old_left = 0.0;
-                    let mut old_right = 0.0;
-                    let mut new_left = 0.0;
-                    let mut new_right = 0.0;
-                    for (source_index, source) in self.sources.iter().enumerate() {
-                        let samples = block_slices[source_index];
-                        let gain = source.gain;
-                        let history = &source.history;
-                        let history_len = history.len();
-
+                let seg_len = seg_end - pos;
+                if seg_len >= 4 {
+                    if self.scratch_cur_left.len() < seg_len {
+                        self.scratch_cur_left.resize(seg_len, 0.0);
+                        self.scratch_cur_right.resize(seg_len, 0.0);
+                        self.scratch_tgt_left.resize(seg_len, 0.0);
+                        self.scratch_tgt_right.resize(seg_len, 0.0);
+                    }
+                    let cur_left = &mut self.scratch_cur_left[..seg_len];
+                    let cur_right = &mut self.scratch_cur_right[..seg_len];
+                    let tgt_left = &mut self.scratch_tgt_left[..seg_len];
+                    let tgt_right = &mut self.scratch_tgt_right[..seg_len];
+                    cur_left.fill(0.0);
+                    cur_right.fill(0.0);
+                    tgt_left.fill(0.0);
+                    tgt_right.fill(0.0);
+                    for source_index in 0..self.sources.len() {
+                        let source = &self.sources[source_index];
+                        let history_len = source.history_f32.len();
+                        let padded = fill_padded_f32(
+                            &mut self.scratch_input,
+                            &source.history_f32,
+                            block_slices[source_index],
+                            source.gain,
+                            pos,
+                            seg_end,
+                        );
                         let cur_pair = self.current_kernels[source_index].pair();
-                        let cur_lt = cur_pair.left_taps();
-                        let cur_rt = cur_pair.right_taps();
-                        let cur_len = cur_lt.len();
-                        let cur_split = cur_len.min(offset + 1);
-                        for tap_index in 0..cur_split {
-                            let input = samples[offset - tap_index] * gain;
-                            old_left += input * cur_lt[tap_index];
-                            old_right += input * cur_rt[tap_index];
-                        }
-                        for tap_index in cur_split..cur_len {
-                            let input = history[history_len - (tap_index - offset)];
-                            old_left += input * cur_lt[tap_index];
-                            old_right += input * cur_rt[tap_index];
-                        }
-
+                        let cur_lt = cur_pair.left_taps_f32();
+                        let cur_rt = cur_pair.right_taps_f32();
+                        let cur_start = history_len - (cur_lt.len() - 1);
+                        crate::direct_fir::accumulate_contiguous_f32(
+                            cur_lt,
+                            cur_rt,
+                            &padded[cur_start..],
+                            cur_left,
+                            cur_right,
+                        );
                         let tgt_pair = self.target_kernels[source_index].pair();
-                        let tgt_lt = tgt_pair.left_taps();
-                        let tgt_rt = tgt_pair.right_taps();
-                        let tgt_len = tgt_lt.len();
-                        let tgt_split = tgt_len.min(offset + 1);
-                        for tap_index in 0..tgt_split {
-                            let input = samples[offset - tap_index] * gain;
-                            new_left += input * tgt_lt[tap_index];
-                            new_right += input * tgt_rt[tap_index];
-                        }
-                        for tap_index in tgt_split..tgt_len {
-                            let input = history[history_len - (tap_index - offset)];
-                            new_left += input * tgt_lt[tap_index];
-                            new_right += input * tgt_rt[tap_index];
-                        }
-                    }
-                    let progress = progress_start + (offset - pos);
-                    let alpha = ((progress + 1) as f64 / self.transition_samples as f64).min(1.0);
-                    let old_weight = 1.0 - alpha;
-                    left[offset] = old_left * old_weight + new_left * alpha;
-                    right[offset] = old_right * old_weight + new_right * alpha;
-                    if !left[offset].is_finite() {
-                        return self.numeric_failure(
-                            left,
-                            right,
-                            crate::OutputChannel::Left,
-                            offset,
+                        let tgt_lt = tgt_pair.left_taps_f32();
+                        let tgt_rt = tgt_pair.right_taps_f32();
+                        let tgt_start = history_len - (tgt_lt.len() - 1);
+                        crate::direct_fir::accumulate_contiguous_f32(
+                            tgt_lt,
+                            tgt_rt,
+                            &padded[tgt_start..],
+                            tgt_left,
+                            tgt_right,
                         );
                     }
-                    if !right[offset].is_finite() {
-                        return self.numeric_failure(
-                            left,
-                            right,
-                            crate::OutputChannel::Right,
-                            offset,
-                        );
+                    let mut non_finite = None;
+                    for i in 0..seg_len {
+                        let offset = pos + i;
+                        let alpha =
+                            ((progress_start + i + 1) as f64 / self.transition_samples as f64)
+                                .min(1.0);
+                        let old_weight = 1.0 - alpha;
+                        let lv = f64::from(cur_left[i]) * old_weight
+                            + f64::from(tgt_left[i]) * alpha;
+                        let rv = f64::from(cur_right[i]) * old_weight
+                            + f64::from(tgt_right[i]) * alpha;
+                        if !lv.is_finite() {
+                            non_finite = Some((crate::OutputChannel::Left, offset));
+                            break;
+                        }
+                        if !rv.is_finite() {
+                            non_finite = Some((crate::OutputChannel::Right, offset));
+                            break;
+                        }
+                        left[offset] = lv;
+                        right[offset] = rv;
+                    }
+                    if let Some((channel, sample_index)) = non_finite {
+                        return self.numeric_failure(left, right, channel, sample_index);
+                    }
+                } else {
+                    for offset in pos..seg_end {
+                        let mut old_left = 0.0;
+                        let mut old_right = 0.0;
+                        let mut new_left = 0.0;
+                        let mut new_right = 0.0;
+                        for (source_index, source) in self.sources.iter().enumerate() {
+                            let samples = block_slices[source_index];
+                            let gain = source.gain;
+                            let history = &source.history;
+                            let history_len = history.len();
+
+                            let cur_pair = self.current_kernels[source_index].pair();
+                            let cur_lt = cur_pair.left_taps();
+                            let cur_rt = cur_pair.right_taps();
+                            let cur_len = cur_lt.len();
+                            let cur_split = cur_len.min(offset + 1);
+                            for tap_index in 0..cur_split {
+                                let input = samples[offset - tap_index] * gain;
+                                old_left += input * cur_lt[tap_index];
+                                old_right += input * cur_rt[tap_index];
+                            }
+                            for tap_index in cur_split..cur_len {
+                                let input = history[history_len - (tap_index - offset)];
+                                old_left += input * cur_lt[tap_index];
+                                old_right += input * cur_rt[tap_index];
+                            }
+
+                            let tgt_pair = self.target_kernels[source_index].pair();
+                            let tgt_lt = tgt_pair.left_taps();
+                            let tgt_rt = tgt_pair.right_taps();
+                            let tgt_len = tgt_lt.len();
+                            let tgt_split = tgt_len.min(offset + 1);
+                            for tap_index in 0..tgt_split {
+                                let input = samples[offset - tap_index] * gain;
+                                new_left += input * tgt_lt[tap_index];
+                                new_right += input * tgt_rt[tap_index];
+                            }
+                            for tap_index in tgt_split..tgt_len {
+                                let input = history[history_len - (tap_index - offset)];
+                                new_left += input * tgt_lt[tap_index];
+                                new_right += input * tgt_rt[tap_index];
+                            }
+                        }
+                        let progress = progress_start + (offset - pos);
+                        let alpha =
+                            ((progress + 1) as f64 / self.transition_samples as f64).min(1.0);
+                        let old_weight = 1.0 - alpha;
+                        left[offset] = old_left * old_weight + new_left * alpha;
+                        right[offset] = old_right * old_weight + new_right * alpha;
+                        if !left[offset].is_finite() {
+                            return self.numeric_failure(
+                                left,
+                                right,
+                                crate::OutputChannel::Left,
+                                offset,
+                            );
+                        }
+                        if !right[offset].is_finite() {
+                            return self.numeric_failure(
+                                left,
+                                right,
+                                crate::OutputChannel::Right,
+                                offset,
+                            );
+                        }
                     }
                 }
                 let next_progress = progress_start + (seg_end - pos);
@@ -806,7 +900,59 @@ impl DynamicBinauralRenderer {
                 }
                 pos = seg_end;
             } else {
-                let steady_result: Result<(), (crate::OutputChannel, usize)> = (|| {
+                let seg_len = block_length - pos;
+                if seg_len >= 4 {
+                    if self.scratch_cur_left.len() < seg_len {
+                        self.scratch_cur_left.resize(seg_len, 0.0);
+                        self.scratch_cur_right.resize(seg_len, 0.0);
+                    }
+                    let acc_left = &mut self.scratch_cur_left[..seg_len];
+                    let acc_right = &mut self.scratch_cur_right[..seg_len];
+                    acc_left.fill(0.0);
+                    acc_right.fill(0.0);
+                    for source_index in 0..self.sources.len() {
+                        let source = &self.sources[source_index];
+                        let history_len = source.history_f32.len();
+                        let padded = fill_padded_f32(
+                            &mut self.scratch_input,
+                            &source.history_f32,
+                            block_slices[source_index],
+                            source.gain,
+                            pos,
+                            block_length,
+                        );
+                        let cur_pair = self.current_kernels[source_index].pair();
+                        let left_taps = cur_pair.left_taps_f32();
+                        let right_taps = cur_pair.right_taps_f32();
+                        let start = history_len - (left_taps.len() - 1);
+                        crate::direct_fir::accumulate_contiguous_f32(
+                            left_taps,
+                            right_taps,
+                            &padded[start..],
+                            acc_left,
+                            acc_right,
+                        );
+                    }
+                    let mut non_finite = None;
+                    for i in 0..seg_len {
+                        let offset = pos + i;
+                        let lv = f64::from(acc_left[i]);
+                        let rv = f64::from(acc_right[i]);
+                        if !lv.is_finite() {
+                            non_finite = Some((crate::OutputChannel::Left, offset));
+                            break;
+                        }
+                        if !rv.is_finite() {
+                            non_finite = Some((crate::OutputChannel::Right, offset));
+                            break;
+                        }
+                        left[offset] = lv;
+                        right[offset] = rv;
+                    }
+                    if let Some((channel, sample_index)) = non_finite {
+                        return self.numeric_failure(left, right, channel, sample_index);
+                    }
+                } else {
                     for source_index in 0..self.sources.len() {
                         let samples = block_slices[source_index];
                         let gain = self.sources[source_index].gain;
@@ -816,9 +962,7 @@ impl DynamicBinauralRenderer {
                         let left_taps = cur_pair.left_taps();
                         let right_taps = cur_pair.right_taps();
                         let tap_count = left_taps.len();
-                        let interior_start = pos.max(tap_count - 1).min(block_length);
-
-                        for offset in pos..interior_start {
+                        for offset in pos..block_length {
                             let mut left_acc = left[offset];
                             let mut right_acc = right[offset];
                             let current_taps = tap_count.min(offset + 1);
@@ -835,48 +979,23 @@ impl DynamicBinauralRenderer {
                             left[offset] = left_acc;
                             right[offset] = right_acc;
                             if !left[offset].is_finite() {
-                                return Err((crate::OutputChannel::Left, offset));
+                                return self.numeric_failure(
+                                    left,
+                                    right,
+                                    crate::OutputChannel::Left,
+                                    offset,
+                                );
                             }
                             if !right[offset].is_finite() {
-                                return Err((crate::OutputChannel::Right, offset));
-                            }
-                        }
-
-                        let mut next_offset = interior_start;
-                        if block_length - interior_start >= 4 {
-                            next_offset = crate::direct_fir::accumulate_interior(
-                                left_taps,
-                                right_taps,
-                                gain,
-                                samples,
-                                left,
-                                right,
-                                interior_start,
-                            )?;
-                        }
-
-                        for offset in next_offset..block_length {
-                            let mut left_acc = left[offset];
-                            let mut right_acc = right[offset];
-                            for tap_index in 0..tap_count {
-                                let input = samples[offset - tap_index] * gain;
-                                left_acc += input * left_taps[tap_index];
-                                right_acc += input * right_taps[tap_index];
-                            }
-                            left[offset] = left_acc;
-                            right[offset] = right_acc;
-                            if !left[offset].is_finite() {
-                                return Err((crate::OutputChannel::Left, offset));
-                            }
-                            if !right[offset].is_finite() {
-                                return Err((crate::OutputChannel::Right, offset));
+                                return self.numeric_failure(
+                                    left,
+                                    right,
+                                    crate::OutputChannel::Right,
+                                    offset,
+                                );
                             }
                         }
                     }
-                    Ok(())
-                })();
-                if let Err((channel, sample_index)) = steady_result {
-                    return self.numeric_failure(left, right, channel, sample_index);
                 }
                 pos = block_length;
             }
@@ -884,6 +1003,9 @@ impl DynamicBinauralRenderer {
 
         for (source_index, source) in self.sources.iter_mut().enumerate() {
             update_binaural_history(&mut source.history, block_slices[source_index], source.gain);
+            for (dst, &src) in source.history_f32.iter_mut().zip(&source.history) {
+                *dst = src as f32;
+            }
             source.tail_remaining = self.current_kernels[source_index]
                 .pair()
                 .tap_count()
@@ -965,6 +1087,38 @@ impl DynamicBinauralRenderer {
             sample_index,
         })
     }
+}
+
+fn fill_padded_f32<'a>(
+    scratch: &'a mut Vec<f32>,
+    history_f32: &[f32],
+    samples: &[f64],
+    gain: f64,
+    pos: usize,
+    seg_end: usize,
+) -> &'a [f32] {
+    let history_len = history_f32.len();
+    let from_hist = history_len.saturating_sub(pos);
+    let sample_start = pos.saturating_sub(history_len);
+    let sample_slice = &samples[sample_start..seg_end];
+    let total_len = from_hist + sample_slice.len();
+    if scratch.len() < total_len {
+        scratch.resize(total_len, 0.0);
+    }
+    let buf = &mut scratch[..total_len];
+    if from_hist > 0 {
+        buf[..from_hist].copy_from_slice(&history_f32[history_len - from_hist..]);
+    }
+    if gain == 1.0 {
+        for (dst, &s) in buf[from_hist..].iter_mut().zip(sample_slice) {
+            *dst = s as f32;
+        }
+    } else {
+        for (dst, &s) in buf[from_hist..].iter_mut().zip(sample_slice) {
+            *dst = (s * gain) as f32;
+        }
+    }
+    buf
 }
 
 fn validate_dynamic_source_set(sources: &[DynamicBinauralSource]) -> Result<(), RenderError> {

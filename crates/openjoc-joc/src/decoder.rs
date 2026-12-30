@@ -17,6 +17,14 @@ use std::{
 
 const QMF_SUBBANDS: usize = 64;
 
+fn phase_panning_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OPENJOC_POINT_PANNING")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("phase"))
+    })
+}
+
 /// Opt-in timing for the reconstruction stages that make up one JOC decode.
 ///
 /// This is diagnostic state only. It is disabled on the normal render path and
@@ -326,7 +334,8 @@ impl JocDecoderState {
         let parse_start = self.timing_start();
         let frame = parse_joc_payload(payload)?;
         self.record_timing(|timing| &mut timing.payload_parsing, parse_start);
-        let decoded = self.decode_frame_inner(&frame, inputs, None)?;
+        let prev_was_flat7 = self.flat7_reconstruction.is_some();
+        let decoded = self.decode_frame_inner(&frame, inputs, None, prev_was_flat7)?;
         Ok((frame, decoded))
     }
 
@@ -384,29 +393,31 @@ impl JocDecoderState {
             && expected_channels == 7
             && samples == MATRIX_TIMESLOTS * QMF_SUBBANDS
         {
+            let prev_was_flat7 = self.flat7_reconstruction.is_some();
             let buffer_start = self.timing_start();
             let mut flat7 = if self.requires_state_reset(frame) {
                 None
             } else {
-                self.flat7_reconstruction.clone()
+                self.flat7_reconstruction.take()
             }
             .unwrap_or_else(|| Flat7Reconstruction::new(expected_channels, frame.objects.len()));
             self.record_timing(|timing| &mut timing.buffer_initialization, buffer_start);
             let analysis_start = self.timing_start();
             let inputs = flat7.analyze(downmix_pcm);
             self.record_timing(|timing| &mut timing.qmf_analysis, analysis_start);
-            let decoded = self.decode_frame_inner(frame, &inputs, Some(flat7))?;
+            let decoded = self.decode_frame_inner(frame, &inputs, Some(flat7), prev_was_flat7)?;
             self.analysis_states.clear();
             return Ok(decoded);
         }
 
+        let prev_was_flat7 = self.flat7_reconstruction.is_some();
         let reset =
             self.requires_state_reset(frame) || self.analysis_states.len() != expected_channels;
         let buffer_start = self.timing_start();
         let mut analysis_states = if reset {
             vec![ReferenceQmf64F64::new(); expected_channels]
         } else {
-            self.analysis_states.clone()
+            std::mem::take(&mut self.analysis_states)
         };
         self.record_timing(|timing| &mut timing.buffer_initialization, buffer_start);
         let analysis_start = self.timing_start();
@@ -417,24 +428,18 @@ impl JocDecoderState {
                 channel
                     .chunks_exact(QMF_SUBBANDS)
                     .map(|chunk| {
-                        let mut block = [0.0; QMF_SUBBANDS];
-                        block.copy_from_slice(chunk);
-                        analysis.analyze(&block)
+                        let block: &[f64; QMF_SUBBANDS] = chunk.try_into().unwrap();
+                        analysis.analyze(block)
                     })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         self.record_timing(|timing| &mut timing.qmf_analysis, analysis_start);
-        let decoded = self.decode_frame_inner(frame, &inputs, None)?;
+        let decoded = self.decode_frame_inner(frame, &inputs, None, prev_was_flat7)?;
         self.analysis_states = analysis_states;
         Ok(decoded)
     }
 
-    /// Decodes a retained JOC frame and commits state only after full success.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JocDecodeError`] for inconsistent model or QMF dimensions.
     #[allow(clippy::too_many_lines)]
     pub fn decode_frame(
         &mut self,
@@ -442,7 +447,8 @@ impl JocDecoderState {
         inputs: &[Vec<[Complex64; QMF_SUBBANDS]>],
     ) -> Result<DecodedJocFrame, JocDecodeError> {
         self.begin_reconstruction_timing();
-        self.decode_frame_inner(frame, inputs, None)
+        let prev_was_flat7 = self.flat7_reconstruction.is_some();
+        self.decode_frame_inner(frame, inputs, None, prev_was_flat7)
     }
 
     fn decode_frame_inner(
@@ -450,6 +456,7 @@ impl JocDecoderState {
         frame: &JocFrame,
         inputs: &[Vec<[Complex64; QMF_SUBBANDS]>],
         mut flat7: Option<Flat7Reconstruction>,
+        prev_was_flat7: bool,
     ) -> Result<DecodedJocFrame, JocDecodeError> {
         if usize::from(frame.header.object_count) != frame.objects.len() {
             return Err(JocDecodeError::HeaderObjectCount {
@@ -470,8 +477,7 @@ impl JocDecoderState {
         }
 
         let state_reset = self.requires_state_reset(frame)
-            || (self.previous_sequence.is_some()
-                && self.flat7_reconstruction.is_some() != flat7.is_some());
+            || (self.previous_sequence.is_some() && prev_was_flat7 != flat7.is_some());
         let buffer_start = self.timing_start();
         let history_available = !state_reset
             && self.previous_matrices.len() == frame.objects.len()
@@ -624,7 +630,7 @@ impl JocDecoderState {
                     if state_reset || self.synthesis_states.len() != frame.objects.len() {
                         vec![ReferenceQmf64F64::new(); frame.objects.len()]
                     } else {
-                        self.synthesis_states.clone()
+                        std::mem::take(&mut self.synthesis_states)
                     };
                 self.record_timing(|timing| &mut timing.buffer_initialization, buffer_start);
                 let mut reconstruction_rows = Vec::with_capacity(reconstruction_qmf.len());
@@ -639,9 +645,7 @@ impl JocDecoderState {
                     reconstruction_rows.push(pcm);
                     self.record_timing(|timing| &mut timing.output_assembly, output_start);
                 }
-                // Keep the experimental plane on the same continuous QMF clock
-                // as the direct plane. Profile changes discard its filter history.
-                let quadrature_rows = if frame.header.downmix_index == 3 {
+                let quadrature_rows = if frame.header.downmix_index == 3 && phase_panning_enabled() {
                     let buffer_start = self.timing_start();
                     quadrature_states = if state_reset
                         || self.quadrature_synthesis_states.len() != frame.objects.len()

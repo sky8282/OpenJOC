@@ -770,6 +770,8 @@ pub struct HrirPair {
     sample_rate_hz: u32,
     left: Vec<f64>,
     right: Vec<f64>,
+    left_f32: Vec<f32>,
+    right_f32: Vec<f32>,
     delays: [usize; 2],
 }
 
@@ -821,10 +823,14 @@ impl HrirPair {
                 });
             }
         }
+        let left_f32 = left.iter().map(|&v| v as f32).collect();
+        let right_f32 = right.iter().map(|&v| v as f32).collect();
         Ok(Self {
             sample_rate_hz,
             left,
             right,
+            left_f32,
+            right_f32,
             delays,
         })
     }
@@ -841,10 +847,19 @@ impl HrirPair {
         &self.left
     }
 
-    /// Returns the right-ear taps in causal order.
     #[must_use]
     pub fn right_taps(&self) -> &[f64] {
         &self.right
+    }
+
+    #[must_use]
+    pub(crate) fn left_taps_f32(&self) -> &[f32] {
+        &self.left_f32
+    }
+
+    #[must_use]
+    pub(crate) fn right_taps_f32(&self) -> &[f32] {
+        &self.right_f32
     }
 
     /// Returns the equal left/right tap count.
@@ -1097,15 +1112,20 @@ struct BinauralRegisteredSource {
     definition: StaticBinauralSource,
     left_taps: Vec<f64>,
     right_taps: Vec<f64>,
+    left_taps_f32: Vec<f32>,
+    right_taps_f32: Vec<f32>,
     history: Vec<f64>,
+    history_f32: Vec<f32>,
     tail_remaining: usize,
 }
 
-/// A static-source binaural renderer using caller-supplied exact-direction HRIRs.
 #[derive(Clone, Debug)]
 pub struct BinauralRenderer {
     sample_rate_hz: u32,
     sources: Vec<BinauralRegisteredSource>,
+    scratch_input: Vec<f32>,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
     tail_started: bool,
     finished: bool,
     requires_reset: bool,
@@ -1166,13 +1186,19 @@ impl BinauralRenderer {
                 definition,
                 left_taps: entry.pair.left.clone(),
                 right_taps: entry.pair.right.clone(),
+                left_taps_f32: entry.pair.left_f32.clone(),
+                right_taps_f32: entry.pair.right_f32.clone(),
                 history: vec![0.0; history_len],
+                history_f32: vec![0.0; history_len],
                 tail_remaining: 0,
             });
         }
         Ok(Self {
             sample_rate_hz,
             sources: registered,
+            scratch_input: Vec::new(),
+            scratch_left: Vec::new(),
+            scratch_right: Vec::new(),
             tail_started: false,
             finished: false,
             requires_reset: false,
@@ -1324,59 +1350,98 @@ impl BinauralRenderer {
         if block_length == 0 {
             return Ok(());
         }
-        for source in &mut self.sources {
-            let block = blocks
-                .iter()
-                .find(|block| block.id == source.definition.id)
-                .ok_or(RenderError::MissingBinauralSource {
-                    id: source.definition.id,
-                })?;
-            let history_len = source.history.len();
-            let mut offset = 0;
-            while offset < block_length {
-                if ACCELERATE && offset == history_len && block_length - offset >= 4 {
-                    offset = match direct_fir::accumulate_interior(
-                        &source.left_taps,
-                        &source.right_taps,
-                        source.definition.gain,
-                        block.samples,
-                        left,
-                        right,
-                        offset,
-                    ) {
-                        Ok(next) => next,
-                        Err((channel, sample_index)) => {
-                            return self.numeric_failure(left, right, channel, sample_index);
-                        }
-                    };
-                    if offset == block_length {
-                        break;
+        if ACCELERATE {
+            if self.scratch_left.len() < block_length {
+                self.scratch_left.resize(block_length, 0.0);
+                self.scratch_right.resize(block_length, 0.0);
+            }
+            let acc_left = &mut self.scratch_left[..block_length];
+            let acc_right = &mut self.scratch_right[..block_length];
+            acc_left.fill(0.0);
+            acc_right.fill(0.0);
+            let scratch_input = &mut self.scratch_input;
+            for source in &self.sources {
+                let block = blocks
+                    .iter()
+                    .find(|block| block.id == source.definition.id)
+                    .ok_or(RenderError::MissingBinauralSource {
+                        id: source.definition.id,
+                    })?;
+                let history_len = source.history_f32.len();
+                let total_len = history_len + block_length;
+                if scratch_input.len() < total_len {
+                    scratch_input.resize(total_len, 0.0);
+                }
+                let padded = &mut scratch_input[..total_len];
+                padded[..history_len].copy_from_slice(&source.history_f32);
+                let gain = source.definition.gain;
+                if gain == 1.0 {
+                    for (dst, &s) in padded[history_len..].iter_mut().zip(block.samples) {
+                        *dst = s as f32;
+                    }
+                } else {
+                    for (dst, &s) in padded[history_len..].iter_mut().zip(block.samples) {
+                        *dst = (s * gain) as f32;
                     }
                 }
-                let mut left_acc = left[offset];
-                let mut right_acc = right[offset];
-                // Keep ascending tap order across both ranges. Current-block
-                // samples need gain; history already contains gained samples.
-                let current_taps = source.left_taps.len().min(offset + 1);
-                for tap_index in 0..current_taps {
-                    let input = block.samples[offset - tap_index] * source.definition.gain;
-                    left_acc += input * source.left_taps[tap_index];
-                    right_acc += input * source.right_taps[tap_index];
+                direct_fir::accumulate_contiguous_f32(
+                    &source.left_taps_f32,
+                    &source.right_taps_f32,
+                    padded,
+                    acc_left,
+                    acc_right,
+                );
+            }
+            let mut non_finite = None;
+            for i in 0..block_length {
+                let lv = f64::from(acc_left[i]);
+                let rv = f64::from(acc_right[i]);
+                if !lv.is_finite() {
+                    non_finite = Some((OutputChannel::Left, i));
+                    break;
                 }
-                for tap_index in current_taps..source.left_taps.len() {
-                    let input = source.history[history_len - (tap_index - offset)];
-                    left_acc += input * source.left_taps[tap_index];
-                    right_acc += input * source.right_taps[tap_index];
+                if !rv.is_finite() {
+                    non_finite = Some((OutputChannel::Right, i));
+                    break;
                 }
-                left[offset] = left_acc;
-                right[offset] = right_acc;
-                if !left[offset].is_finite() {
-                    return self.numeric_failure(left, right, OutputChannel::Left, offset);
+                left[i] = lv;
+                right[i] = rv;
+            }
+            if let Some((channel, index)) = non_finite {
+                return self.numeric_failure(left, right, channel, index);
+            }
+        } else {
+            for source in &mut self.sources {
+                let block = blocks
+                    .iter()
+                    .find(|block| block.id == source.definition.id)
+                    .ok_or(RenderError::MissingBinauralSource {
+                        id: source.definition.id,
+                    })?;
+                let history_len = source.history.len();
+                for offset in 0..block_length {
+                    let mut left_acc = left[offset];
+                    let mut right_acc = right[offset];
+                    let current_taps = source.left_taps.len().min(offset + 1);
+                    for tap_index in 0..current_taps {
+                        let input = block.samples[offset - tap_index] * source.definition.gain;
+                        left_acc += input * source.left_taps[tap_index];
+                        right_acc += input * source.right_taps[tap_index];
+                    }
+                    for tap_index in current_taps..source.left_taps.len() {
+                        let input = source.history[history_len - (tap_index - offset)];
+                        left_acc += input * source.left_taps[tap_index];
+                        right_acc += input * source.right_taps[tap_index];
+                    }
+                    left[offset] = left_acc;
+                    right[offset] = right_acc;
+                    if !left[offset].is_finite() {
+                        return self.numeric_failure(left, right, OutputChannel::Left, offset);
+                    }
+                    if !right[offset].is_finite() {
+                        return self.numeric_failure(left, right, OutputChannel::Right, offset);
+                    }
                 }
-                if !right[offset].is_finite() {
-                    return self.numeric_failure(left, right, OutputChannel::Right, offset);
-                }
-                offset += 1;
             }
         }
         for source in &mut self.sources {
@@ -1387,6 +1452,9 @@ impl BinauralRenderer {
                     id: source.definition.id,
                 })?;
             update_binaural_history(&mut source.history, block.samples, source.definition.gain);
+            for (dst, &src) in source.history_f32.iter_mut().zip(&source.history) {
+                *dst = src as f32;
+            }
             source.tail_remaining = source.history.len();
         }
         Ok(())
@@ -1447,10 +1515,13 @@ impl BinauralRenderer {
         for source in &mut self.sources {
             if requested >= source.history.len() {
                 source.history.fill(0.0);
+                source.history_f32.fill(0.0);
             } else if requested > 0 {
                 source.history.copy_within(requested.., 0);
                 let fill_start = source.history.len() - requested;
                 source.history[fill_start..].fill(0.0);
+                source.history_f32.copy_within(requested.., 0);
+                source.history_f32[fill_start..].fill(0.0);
             }
             source.tail_remaining -= requested.min(source.tail_remaining);
         }
@@ -1464,6 +1535,7 @@ impl BinauralRenderer {
     pub fn reset(&mut self) {
         for source in &mut self.sources {
             source.history.fill(0.0);
+            source.history_f32.fill(0.0);
             source.tail_remaining = 0;
         }
         self.tail_started = false;
