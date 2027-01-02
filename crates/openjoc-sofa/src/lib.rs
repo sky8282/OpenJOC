@@ -1637,23 +1637,14 @@ fn resolve_orientation_f32(
     #[cfg(feature = "orientation-profile")]
     drop(lookup_span);
     let neighborhood = if let Some(index) = index {
-        if bank.direction_count() < 2 {
+        let direction_count = bank.direction_count();
+        if direction_count < 2 {
             return Err(SofaError::InsufficientInterpolationData {
                 required: 2,
-                available: bank.direction_count(),
+                available: direction_count,
             });
         }
-        #[cfg(feature = "orientation-profile")]
-        let ranking_span = orientation_profile::Span::new(2);
-        let candidates = index.nearest(bank, target, 128);
-        #[cfg(feature = "orientation-profile")]
-        drop(ranking_span);
-        orientation_neighborhood_from_candidates(
-            target,
-            bank.direction_count(),
-            &candidates,
-            |i| bank.records()[i].direction,
-        )?
+        resolve_indexed_orientation_neighborhood(bank, index, target, direction_count)?
     } else {
         find_interpolation_neighborhood_for_listener_orientation(
             target,
@@ -3920,9 +3911,156 @@ pub mod orientation_profile {
     }
 }
 
+fn resolve_indexed_orientation_neighborhood(
+    bank: &BuiltinHrirF32Bank,
+    index: &OrientationDirectionIndex,
+    target: [f64; 3],
+    direction_count: usize,
+) -> Result<InterpolationNeighborhood, SofaError> {
+    let projection = TangentProjection::new(target);
+
+    #[cfg(feature = "orientation-profile")]
+    let ranking_span = orientation_profile::Span::new(2);
+    let mut buf8 = [Candidate {
+        index: 0,
+        angle: 0.0,
+        dot: -2.0,
+    }; 8];
+    let n8 = index.nearest_into_slice(target, &mut buf8);
+    #[cfg(feature = "orientation-profile")]
+    drop(ranking_span);
+
+    {
+        #[cfg(feature = "orientation-profile")]
+        let _geometry_span = orientation_profile::Span::new(3);
+        let mut dirs8 = [[0.0_f64; 3]; 8];
+        let mut proj8 = [[0.0_f64; 2]; 8];
+        for i in 0..n8 {
+            let d = bank.records()[buf8[i].index].direction;
+            dirs8[i] = d;
+            if let Some(p) = projection {
+                proj8[i] = p.project(target, d);
+            }
+        }
+        let proj_slice = projection.map(|_| &proj8[..n8]);
+        if let Ok(nb) = find_interpolation_neighborhood_for_candidate_expansion(
+            target,
+            &buf8[..n8],
+            &dirs8[..n8],
+            proj_slice,
+            0,
+            n8,
+            false,
+        ) {
+            return Ok(nb);
+        }
+    }
+
+    if direction_count <= 8 {
+        return orientation_neighborhood_from_candidates(
+            target,
+            direction_count,
+            &buf8[..n8],
+            |i| bank.records()[i].direction,
+        );
+    }
+
+    if direction_count > 8 {
+        #[cfg(feature = "orientation-profile")]
+        let ranking_span = orientation_profile::Span::new(2);
+        let mut buf16 = [Candidate {
+            index: 0,
+            angle: 0.0,
+            dot: -2.0,
+        }; 16];
+        let n16 = index.nearest_into_slice(target, &mut buf16);
+        #[cfg(feature = "orientation-profile")]
+        drop(ranking_span);
+
+        #[cfg(feature = "orientation-profile")]
+        let _geometry_span = orientation_profile::Span::new(3);
+        let mut dirs16 = [[0.0_f64; 3]; 16];
+        let mut proj16 = [[0.0_f64; 2]; 16];
+        for i in 0..n16 {
+            let d = bank.records()[buf16[i].index].direction;
+            dirs16[i] = d;
+            if let Some(p) = projection {
+                proj16[i] = p.project(target, d);
+            }
+        }
+        let proj_slice = projection.map(|_| &proj16[..n16]);
+        if let Ok(nb) = find_interpolation_neighborhood_for_candidate_expansion(
+            target,
+            &buf16[..n16],
+            &dirs16[..n16],
+            proj_slice,
+            n8,
+            n16,
+            false,
+        ) {
+            return Ok(nb);
+        }
+        if direction_count <= 16 {
+            return orientation_neighborhood_from_candidates(
+                target,
+                direction_count,
+                &buf16[..n16],
+                |i| bank.records()[i].direction,
+            );
+        }
+    }
+
+    #[cfg(feature = "orientation-profile")]
+    let ranking_span = orientation_profile::Span::new(2);
+    let candidates = index.nearest(bank, target, 128);
+    #[cfg(feature = "orientation-profile")]
+    drop(ranking_span);
+    orientation_neighborhood_from_candidates(target, direction_count, &candidates, |i| {
+        bank.records()[i].direction
+    })
+}
+
+#[inline]
+fn candidate_heap_push(heap: &mut [Candidate], len: &mut usize, item: Candidate) {
+    let mut idx = *len;
+    heap[idx] = item;
+    *len = idx + 1;
+    while idx > 0 {
+        let parent = (idx - 1) >> 1;
+        if is_better_candidate(&heap[parent], &heap[idx]) {
+            heap.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn candidate_heap_sift_down(heap: &mut [Candidate], n: usize, mut idx: usize) {
+    loop {
+        let left = (idx << 1) + 1;
+        if left >= n {
+            break;
+        }
+        let mut worst = left;
+        let right = left + 1;
+        if right < n && is_better_candidate(&heap[left], &heap[right]) {
+            worst = right;
+        }
+        if is_better_candidate(&heap[idx], &heap[worst]) {
+            heap.swap(idx, worst);
+            idx = worst;
+        } else {
+            break;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OrientationDirectionIndex {
     order: Vec<usize>,
+    dirs: Vec<[f64; 3]>,
     nodes: Vec<DirectionNode>,
 }
 
@@ -3938,9 +4076,15 @@ impl OrientationDirectionIndex {
     fn new(bank: &BuiltinHrirF32Bank) -> Self {
         let mut index = Self {
             order: (0..bank.direction_count()).collect(),
+            dirs: Vec::new(),
             nodes: Vec::new(),
         };
         index.build(bank, 0..bank.direction_count());
+        index.dirs = index
+            .order
+            .iter()
+            .map(|&i| bank.records()[i].direction)
+            .collect();
         index
     }
 
@@ -3977,98 +4121,166 @@ impl OrientationDirectionIndex {
         node
     }
 
+    #[inline]
     fn upper_dot(&self, node: usize, target: [f64; 3]) -> f64 {
         let node = &self.nodes[node];
-        let products = std::array::from_fn::<_, 3, _>(|axis| {
-            target[axis]
-                * if target[axis] >= 0.0 {
-                    node.upper[axis]
-                } else {
-                    node.lower[axis]
-                }
-        });
-        // Round outward conservatively for three products and two additions.
-        // Prune only on strict inequality; equal dots must retain lowest index.
-        products.iter().sum::<f64>()
-            + 16.0 * f64::EPSILON * (1.0 + products.iter().map(|x| x.abs()).sum::<f64>())
+        let p0 = target[0]
+            * if target[0] >= 0.0 {
+                node.upper[0]
+            } else {
+                node.lower[0]
+            };
+        let p1 = target[1]
+            * if target[1] >= 0.0 {
+                node.upper[1]
+            } else {
+                node.lower[1]
+            };
+        let p2 = target[2]
+            * if target[2] >= 0.0 {
+                node.upper[2]
+            } else {
+                node.lower[2]
+            };
+        (p0 + p1 + p2) + 16.0 * f64::EPSILON * (1.0 + p0.abs() + p1.abs() + p2.abs())
     }
 
-    fn exact(&self, bank: &BuiltinHrirF32Bank, target: [f64; 3]) -> Option<usize> {
+    fn exact(&self, _bank: &BuiltinHrirF32Bank, target: [f64; 3]) -> Option<usize> {
         let mut found = None;
-        self.visit_exact(0, bank, target, &mut found);
+        if self.nodes.is_empty() {
+            return None;
+        }
+        self.visit_exact(0, target, &mut found);
         found
     }
 
-    fn visit_exact(
-        &self,
-        node: usize,
-        bank: &BuiltinHrirF32Bank,
-        target: [f64; 3],
-        found: &mut Option<usize>,
-    ) {
+    fn visit_exact(&self, node: usize, target: [f64; 3], found: &mut Option<usize>) {
         if self.upper_dot(node, target) < 1.0 - 1.0e-12 {
             return;
         }
-        if let Some([left, right]) = self.nodes[node].children {
-            self.visit_exact(left, bank, target, found);
-            self.visit_exact(right, bank, target, found);
+        let n = &self.nodes[node];
+        if let Some([left, right]) = n.children {
+            self.visit_exact(left, target, found);
+            self.visit_exact(right, target, found);
         } else {
-            for &i in &self.order[self.nodes[node].range.clone()] {
-                if found.is_none_or(|current| i < current)
-                    && directions_match(target, bank.records()[i].direction)
-                {
+            let start = n.range.start;
+            let end = n.range.end;
+            let order = &self.order[start..end];
+            let dirs = &self.dirs[start..end];
+            for (&i, &dir) in order.iter().zip(dirs) {
+                if found.is_none_or(|current| i < current) && directions_match(target, dir) {
                     *found = Some(i);
                 }
             }
         }
     }
 
-    fn nearest(&self, bank: &BuiltinHrirF32Bank, target: [f64; 3], limit: usize) -> Vec<Candidate> {
-        let mut heap = BinaryHeap::with_capacity(limit);
-        self.visit(0, bank, target, limit, &mut heap);
-        sorted_candidates(heap)
+    fn nearest_into_slice(&self, target: [f64; 3], out: &mut [Candidate]) -> usize {
+        let limit = out.len();
+        if limit == 0 || self.nodes.is_empty() {
+            return 0;
+        }
+        let mut len = 0usize;
+        let root_upper = self.upper_dot(0, target);
+        self.visit_slice(0, root_upper, target, limit, out, &mut len);
+        let filled = &mut out[..len];
+        filled.sort_unstable_by(|left, right| {
+            if left.dot == right.dot {
+                left.index.cmp(&right.index)
+            } else {
+                right.dot.partial_cmp(&left.dot).unwrap_or(Ordering::Equal)
+            }
+        });
+        for candidate in filled.iter_mut() {
+            candidate.angle = candidate.dot.acos();
+        }
+        len
     }
 
-    fn visit(
+    fn nearest(&self, _bank: &BuiltinHrirF32Bank, target: [f64; 3], limit: usize) -> Vec<Candidate> {
+        if limit == 0 || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut buf = vec![
+            Candidate {
+                index: 0,
+                angle: 0.0,
+                dot: -2.0,
+            };
+            limit
+        ];
+        let len = self.nearest_into_slice(target, &mut buf);
+        buf.truncate(len);
+        buf
+    }
+
+    fn visit_slice(
         &self,
         node: usize,
-        bank: &BuiltinHrirF32Bank,
+        node_upper: f64,
         target: [f64; 3],
         limit: usize,
-        heap: &mut BinaryHeap<CandidateHeapEntry>,
+        heap: &mut [Candidate],
+        len: &mut usize,
     ) {
-        if heap.len() == limit
-            && heap
-                .peek()
-                .is_some_and(|worst| self.upper_dot(node, target) < worst.0.dot)
-        {
+        if *len == limit && node_upper < heap[0].dot {
             return;
         }
-        if let Some([left, right]) = self.nodes[node].children {
-            let (first, second) = if self.upper_dot(left, target) >= self.upper_dot(right, target) {
-                (left, right)
+        let n = &self.nodes[node];
+        if let Some([left, right]) = n.children {
+            let lu = self.upper_dot(left, target);
+            let ru = self.upper_dot(right, target);
+            let (first, fu, second, su) = if lu >= ru {
+                (left, lu, right, ru)
             } else {
-                (right, left)
+                (right, ru, left, lu)
             };
-            self.visit(first, bank, target, limit, heap);
-            self.visit(second, bank, target, limit, heap);
+            if *len < limit || fu >= heap[0].dot {
+                self.visit_slice(first, fu, target, limit, heap, len);
+            }
+            if *len < limit || su >= heap[0].dot {
+                self.visit_slice(second, su, target, limit, heap, len);
+            }
         } else {
-            for &i in &self.order[self.nodes[node].range.clone()] {
-                let candidate = CandidateHeapEntry(Candidate {
-                    index: i,
-                    dot: dot_array(target, bank.records()[i].direction).clamp(-1.0, 1.0),
-                    angle: 0.0,
-                });
-                if heap.len() < limit {
-                    heap.push(candidate);
-                } else if heap
-                    .peek()
-                    .is_some_and(|worst| is_better_candidate(&candidate.0, &worst.0))
-                {
-                    heap.pop();
-                    heap.push(candidate);
+            let start = n.range.start;
+            let end = n.range.end;
+            let order = &self.order[start..end];
+            let dirs = &self.dirs[start..end];
+            let mut cur_len = *len;
+            let mut worst_dot = if cur_len == limit {
+                heap[0].dot
+            } else {
+                f64::NEG_INFINITY
+            };
+            for (&i, &dir) in order.iter().zip(dirs) {
+                let dot = dot_array(target, dir).clamp(-1.0, 1.0);
+                if cur_len < limit {
+                    candidate_heap_push(
+                        heap,
+                        &mut cur_len,
+                        Candidate {
+                            index: i,
+                            dot,
+                            angle: 0.0,
+                        },
+                    );
+                    if cur_len == limit {
+                        worst_dot = heap[0].dot;
+                    }
+                } else if dot >= worst_dot {
+                    let cand = Candidate {
+                        index: i,
+                        dot,
+                        angle: 0.0,
+                    };
+                    if is_better_candidate(&cand, &heap[0]) {
+                        heap[0] = cand;
+                        candidate_heap_sift_down(heap, limit, 0);
+                        worst_dot = heap[0].dot;
+                    }
                 }
             }
+            *len = cur_len;
         }
     }
 }

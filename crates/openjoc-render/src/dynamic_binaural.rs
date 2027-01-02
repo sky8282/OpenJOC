@@ -145,6 +145,17 @@ pub struct DynamicBinauralRenderer {
     scratch_cur_right: Vec<f32>,
     scratch_tgt_left: Vec<f32>,
     scratch_tgt_right: Vec<f32>,
+    fft_plan: Option<crate::direct_fir::RealFftPlan>,
+    fft_ws: crate::direct_fir::FftOverlapSaveWorkspace,
+    fft_cur: Vec<crate::direct_fir::FftKernelPair>,
+    fft_cur_plan_size: usize,
+    fft_cur_dirty: bool,
+    fft_tgt: Vec<crate::direct_fir::FftKernelPair>,
+    fft_tgt_plan_size: usize,
+    fft_tgt_dirty: bool,
+    fft_pend: Vec<crate::direct_fir::FftKernelPair>,
+    fft_pend_plan_size: usize,
+    fft_pend_dirty: bool,
 }
 
 impl DynamicBinauralRenderer {
@@ -244,6 +255,17 @@ impl DynamicBinauralRenderer {
             scratch_cur_right: Vec::new(),
             scratch_tgt_left: Vec::new(),
             scratch_tgt_right: Vec::new(),
+            fft_plan: None,
+            fft_ws: crate::direct_fir::FftOverlapSaveWorkspace::default(),
+            fft_cur: Vec::new(),
+            fft_cur_plan_size: 0,
+            fft_cur_dirty: true,
+            fft_tgt: Vec::new(),
+            fft_tgt_plan_size: 0,
+            fft_tgt_dirty: true,
+            fft_pend: Vec::new(),
+            fft_pend_plan_size: 0,
+            fft_pend_dirty: true,
         })
     }
 
@@ -393,8 +415,10 @@ impl DynamicBinauralRenderer {
             self.target_sequence.replace(sequence)
         };
         let retired_kernels = if self.transition_progress.is_some() {
+            self.fft_pend_dirty = true;
             std::mem::replace(&mut self.pending_kernels, kernels)
         } else {
+            self.fft_tgt_dirty = true;
             std::mem::replace(&mut self.target_kernels, kernels)
         };
         self.last_accepted_sequence = sequence;
@@ -615,6 +639,9 @@ impl DynamicBinauralRenderer {
         self.transition_progress = None;
         self.logical_sample_count = 0;
         self.lifecycle = DynamicLifecycle::Active;
+        self.fft_cur_dirty = true;
+        self.fft_tgt_dirty = true;
+        self.fft_pend_dirty = true;
         Ok(vec![retired_current, retired_target, retired_pending])
     }
 
@@ -759,48 +786,205 @@ impl DynamicBinauralRenderer {
                         self.scratch_tgt_left.resize(seg_len, 0.0);
                         self.scratch_tgt_right.resize(seg_len, 0.0);
                     }
-                    let cur_left = &mut self.scratch_cur_left[..seg_len];
-                    let cur_right = &mut self.scratch_cur_right[..seg_len];
-                    let tgt_left = &mut self.scratch_tgt_left[..seg_len];
-                    let tgt_right = &mut self.scratch_tgt_right[..seg_len];
-                    cur_left.fill(0.0);
-                    cur_right.fill(0.0);
-                    tgt_left.fill(0.0);
-                    tgt_right.fill(0.0);
-                    for source_index in 0..self.sources.len() {
-                        let source = &self.sources[source_index];
-                        let history_len = source.history_f32.len();
-                        let padded = fill_padded_f32(
-                            &mut self.scratch_input,
-                            &source.history_f32,
-                            block_slices[source_index],
-                            source.gain,
-                            pos,
-                            seg_end,
-                        );
-                        let cur_pair = self.current_kernels[source_index].pair();
-                        let cur_lt = cur_pair.left_taps_f32();
-                        let cur_rt = cur_pair.right_taps_f32();
-                        let cur_start = history_len - (cur_lt.len() - 1);
-                        crate::direct_fir::accumulate_contiguous_f32(
-                            cur_lt,
-                            cur_rt,
-                            &padded[cur_start..],
-                            cur_left,
-                            cur_right,
-                        );
-                        let tgt_pair = self.target_kernels[source_index].pair();
-                        let tgt_lt = tgt_pair.left_taps_f32();
-                        let tgt_rt = tgt_pair.right_taps_f32();
-                        let tgt_start = history_len - (tgt_lt.len() - 1);
-                        crate::direct_fir::accumulate_contiguous_f32(
-                            tgt_lt,
-                            tgt_rt,
-                            &padded[tgt_start..],
-                            tgt_left,
-                            tgt_right,
-                        );
+                    let max_taps = max_kernel_taps(&self.current_kernels)
+                        .max(max_kernel_taps(&self.target_kernels));
+                    if max_taps >= FFT_MIN_TAPS && seg_len >= FFT_MIN_SEG_LEN {
+                        let fft_size = choose_fft_size(max_taps);
+                        self.ensure_fft_ready(fft_size, true);
+                        let plan = self.fft_plan.as_ref().expect("fft plan ready");
+                        let half = plan.half();
+                        let base_shift = max_taps - 1;
+                        let hop = fft_size - base_shift;
+                        let cur_left = &mut self.scratch_cur_left[..seg_len];
+                        let cur_right = &mut self.scratch_cur_right[..seg_len];
+                        let tgt_left = &mut self.scratch_tgt_left[..seg_len];
+                        let tgt_right = &mut self.scratch_tgt_right[..seg_len];
+                        cur_left.fill(0.0);
+                        cur_right.fill(0.0);
+                        tgt_left.fill(0.0);
+                        tgt_right.fill(0.0);
+                        let ws = &mut self.fft_ws;
+                        let fft_cur = &self.fft_cur;
+                        let fft_tgt = &self.fft_tgt;
+                        let sources = &self.sources;
+                        let mut off = 0usize;
+                        while off < seg_len {
+                            let valid = hop.min(seg_len - off);
+                            let hop_pos = pos + off;
+                            ws.acc_cur_l_re[..half].fill(0.0);
+                            ws.acc_cur_l_im[..half].fill(0.0);
+                            ws.acc_cur_r_re[..half].fill(0.0);
+                            ws.acc_cur_r_im[..half].fill(0.0);
+                            ws.acc_tgt_l_re[..half].fill(0.0);
+                            ws.acc_tgt_l_im[..half].fill(0.0);
+                            ws.acc_tgt_r_re[..half].fill(0.0);
+                            ws.acc_tgt_r_im[..half].fill(0.0);
+                            let mut cur_l_nyq = 0.0f32;
+                            let mut cur_r_nyq = 0.0f32;
+                            let mut tgt_l_nyq = 0.0f32;
+                            let mut tgt_r_nyq = 0.0f32;
+                            let mut any_nonzero = false;
+                            for source_index in 0..sources.len() {
+                                let source = &sources[source_index];
+                                let in_len = fill_fft_hop_f32(
+                                    &mut ws.time_buf[..fft_size],
+                                    &source.history_f32,
+                                    block_slices[source_index],
+                                    source.gain,
+                                    hop_pos,
+                                    valid,
+                                    base_shift,
+                                );
+                                if crate::direct_fir::slice_all_zero_f32(&ws.time_buf[..in_len]) {
+                                    continue;
+                                }
+                                any_nonzero = true;
+                                let src_nyq = plan.rfft(
+                                    &ws.time_buf[..fft_size],
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                );
+                                let kc = &fft_cur[source_index];
+                                crate::direct_fir::complex_mac_f32(
+                                    &mut ws.acc_cur_l_re[..half],
+                                    &mut ws.acc_cur_l_im[..half],
+                                    &ws.src_re[..half],
+                                    &ws.src_im[..half],
+                                    &kc.left_re[..half],
+                                    &kc.left_im[..half],
+                                );
+                                cur_l_nyq += src_nyq * kc.left_nyq;
+                                crate::direct_fir::complex_mac_f32(
+                                    &mut ws.acc_cur_r_re[..half],
+                                    &mut ws.acc_cur_r_im[..half],
+                                    &ws.src_re[..half],
+                                    &ws.src_im[..half],
+                                    &kc.right_re[..half],
+                                    &kc.right_im[..half],
+                                );
+                                cur_r_nyq += src_nyq * kc.right_nyq;
+                                let kt = &fft_tgt[source_index];
+                                crate::direct_fir::complex_mac_f32(
+                                    &mut ws.acc_tgt_l_re[..half],
+                                    &mut ws.acc_tgt_l_im[..half],
+                                    &ws.src_re[..half],
+                                    &ws.src_im[..half],
+                                    &kt.left_re[..half],
+                                    &kt.left_im[..half],
+                                );
+                                tgt_l_nyq += src_nyq * kt.left_nyq;
+                                crate::direct_fir::complex_mac_f32(
+                                    &mut ws.acc_tgt_r_re[..half],
+                                    &mut ws.acc_tgt_r_im[..half],
+                                    &ws.src_re[..half],
+                                    &ws.src_im[..half],
+                                    &kt.right_re[..half],
+                                    &kt.right_im[..half],
+                                );
+                                tgt_r_nyq += src_nyq * kt.right_nyq;
+                            }
+                            if any_nonzero {
+                                plan.irfft_unscaled(
+                                    &ws.acc_cur_l_re[..half],
+                                    &ws.acc_cur_l_im[..half],
+                                    cur_l_nyq,
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                    &mut ws.time_buf[..fft_size],
+                                );
+                                cur_left[off..off + valid]
+                                    .copy_from_slice(&ws.time_buf[base_shift..base_shift + valid]);
+                                plan.irfft_unscaled(
+                                    &ws.acc_cur_r_re[..half],
+                                    &ws.acc_cur_r_im[..half],
+                                    cur_r_nyq,
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                    &mut ws.time_buf[..fft_size],
+                                );
+                                cur_right[off..off + valid]
+                                    .copy_from_slice(&ws.time_buf[base_shift..base_shift + valid]);
+                                plan.irfft_unscaled(
+                                    &ws.acc_tgt_l_re[..half],
+                                    &ws.acc_tgt_l_im[..half],
+                                    tgt_l_nyq,
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                    &mut ws.time_buf[..fft_size],
+                                );
+                                tgt_left[off..off + valid]
+                                    .copy_from_slice(&ws.time_buf[base_shift..base_shift + valid]);
+                                plan.irfft_unscaled(
+                                    &ws.acc_tgt_r_re[..half],
+                                    &ws.acc_tgt_r_im[..half],
+                                    tgt_r_nyq,
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                    &mut ws.time_buf[..fft_size],
+                                );
+                                tgt_right[off..off + valid]
+                                    .copy_from_slice(&ws.time_buf[base_shift..base_shift + valid]);
+                            }
+                            off += valid;
+                        }
+                    } else {
+                        let cur_left = &mut self.scratch_cur_left[..seg_len];
+                        let cur_right = &mut self.scratch_cur_right[..seg_len];
+                        let tgt_left = &mut self.scratch_tgt_left[..seg_len];
+                        let tgt_right = &mut self.scratch_tgt_right[..seg_len];
+                        cur_left.fill(0.0);
+                        cur_right.fill(0.0);
+                        tgt_left.fill(0.0);
+                        tgt_right.fill(0.0);
+                        for source_index in 0..self.sources.len() {
+                            let source = &self.sources[source_index];
+                            let history_len = source.history_f32.len();
+                            let padded = fill_padded_f32(
+                                &mut self.scratch_input,
+                                &source.history_f32,
+                                block_slices[source_index],
+                                source.gain,
+                                pos,
+                                seg_end,
+                            );
+                            let cur_pair = self.current_kernels[source_index].pair();
+                            let cur_lt = cur_pair.left_taps_f32();
+                            let cur_rt = cur_pair.right_taps_f32();
+                            let cur_start = history_len - (cur_lt.len() - 1);
+                            crate::direct_fir::accumulate_contiguous_f32(
+                                cur_lt,
+                                cur_rt,
+                                &padded[cur_start..],
+                                cur_left,
+                                cur_right,
+                            );
+                            let tgt_pair = self.target_kernels[source_index].pair();
+                            let tgt_lt = tgt_pair.left_taps_f32();
+                            let tgt_rt = tgt_pair.right_taps_f32();
+                            let tgt_start = history_len - (tgt_lt.len() - 1);
+                            crate::direct_fir::accumulate_contiguous_f32(
+                                tgt_lt,
+                                tgt_rt,
+                                &padded[tgt_start..],
+                                tgt_left,
+                                tgt_right,
+                            );
+                        }
                     }
+                    let cur_left = &self.scratch_cur_left[..seg_len];
+                    let cur_right = &self.scratch_cur_right[..seg_len];
+                    let tgt_left = &self.scratch_tgt_left[..seg_len];
+                    let tgt_right = &self.scratch_tgt_right[..seg_len];
                     let mut non_finite = None;
                     for i in 0..seg_len {
                         let offset = pos + i;
@@ -908,33 +1092,133 @@ impl DynamicBinauralRenderer {
                         self.scratch_cur_left.resize(seg_len, 0.0);
                         self.scratch_cur_right.resize(seg_len, 0.0);
                     }
-                    let acc_left = &mut self.scratch_cur_left[..seg_len];
-                    let acc_right = &mut self.scratch_cur_right[..seg_len];
-                    acc_left.fill(0.0);
-                    acc_right.fill(0.0);
-                    for source_index in 0..self.sources.len() {
-                        let source = &self.sources[source_index];
-                        let history_len = source.history_f32.len();
-                        let padded = fill_padded_f32(
-                            &mut self.scratch_input,
-                            &source.history_f32,
-                            block_slices[source_index],
-                            source.gain,
-                            pos,
-                            block_length,
-                        );
-                        let cur_pair = self.current_kernels[source_index].pair();
-                        let left_taps = cur_pair.left_taps_f32();
-                        let right_taps = cur_pair.right_taps_f32();
-                        let start = history_len - (left_taps.len() - 1);
-                        crate::direct_fir::accumulate_contiguous_f32(
-                            left_taps,
-                            right_taps,
-                            &padded[start..],
-                            acc_left,
-                            acc_right,
-                        );
+                    let max_taps = max_kernel_taps(&self.current_kernels);
+                    if max_taps >= FFT_MIN_TAPS && seg_len >= FFT_MIN_SEG_LEN {
+                        let fft_size = choose_fft_size(max_taps);
+                        self.ensure_fft_ready(fft_size, false);
+                        let plan = self.fft_plan.as_ref().expect("fft plan ready");
+                        let half = plan.half();
+                        let base_shift = max_taps - 1;
+                        let hop = fft_size - base_shift;
+                        let acc_left = &mut self.scratch_cur_left[..seg_len];
+                        let acc_right = &mut self.scratch_cur_right[..seg_len];
+                        acc_left.fill(0.0);
+                        acc_right.fill(0.0);
+                        let ws = &mut self.fft_ws;
+                        let fft_cur = &self.fft_cur;
+                        let sources = &self.sources;
+                        let mut off = 0usize;
+                        while off < seg_len {
+                            let valid = hop.min(seg_len - off);
+                            let hop_pos = pos + off;
+                            ws.acc_cur_l_re[..half].fill(0.0);
+                            ws.acc_cur_l_im[..half].fill(0.0);
+                            ws.acc_cur_r_re[..half].fill(0.0);
+                            ws.acc_cur_r_im[..half].fill(0.0);
+                            let mut cur_l_nyq = 0.0f32;
+                            let mut cur_r_nyq = 0.0f32;
+                            let mut any_nonzero = false;
+                            for source_index in 0..sources.len() {
+                                let source = &sources[source_index];
+                                let in_len = fill_fft_hop_f32(
+                                    &mut ws.time_buf[..fft_size],
+                                    &source.history_f32,
+                                    block_slices[source_index],
+                                    source.gain,
+                                    hop_pos,
+                                    valid,
+                                    base_shift,
+                                );
+                                if crate::direct_fir::slice_all_zero_f32(&ws.time_buf[..in_len]) {
+                                    continue;
+                                }
+                                any_nonzero = true;
+                                let src_nyq = plan.rfft(
+                                    &ws.time_buf[..fft_size],
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                );
+                                let kc = &fft_cur[source_index];
+                                crate::direct_fir::complex_mac_f32(
+                                    &mut ws.acc_cur_l_re[..half],
+                                    &mut ws.acc_cur_l_im[..half],
+                                    &ws.src_re[..half],
+                                    &ws.src_im[..half],
+                                    &kc.left_re[..half],
+                                    &kc.left_im[..half],
+                                );
+                                cur_l_nyq += src_nyq * kc.left_nyq;
+                                crate::direct_fir::complex_mac_f32(
+                                    &mut ws.acc_cur_r_re[..half],
+                                    &mut ws.acc_cur_r_im[..half],
+                                    &ws.src_re[..half],
+                                    &ws.src_im[..half],
+                                    &kc.right_re[..half],
+                                    &kc.right_im[..half],
+                                );
+                                cur_r_nyq += src_nyq * kc.right_nyq;
+                            }
+                            if any_nonzero {
+                                plan.irfft_unscaled(
+                                    &ws.acc_cur_l_re[..half],
+                                    &ws.acc_cur_l_im[..half],
+                                    cur_l_nyq,
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                    &mut ws.time_buf[..fft_size],
+                                );
+                                acc_left[off..off + valid]
+                                    .copy_from_slice(&ws.time_buf[base_shift..base_shift + valid]);
+                                plan.irfft_unscaled(
+                                    &ws.acc_cur_r_re[..half],
+                                    &ws.acc_cur_r_im[..half],
+                                    cur_r_nyq,
+                                    &mut ws.tmp_re[..half],
+                                    &mut ws.tmp_im[..half],
+                                    &mut ws.src_re[..half],
+                                    &mut ws.src_im[..half],
+                                    &mut ws.time_buf[..fft_size],
+                                );
+                                acc_right[off..off + valid]
+                                    .copy_from_slice(&ws.time_buf[base_shift..base_shift + valid]);
+                            }
+                            off += valid;
+                        }
+                    } else {
+                        let acc_left = &mut self.scratch_cur_left[..seg_len];
+                        let acc_right = &mut self.scratch_cur_right[..seg_len];
+                        acc_left.fill(0.0);
+                        acc_right.fill(0.0);
+                        for source_index in 0..self.sources.len() {
+                            let source = &self.sources[source_index];
+                            let history_len = source.history_f32.len();
+                            let padded = fill_padded_f32(
+                                &mut self.scratch_input,
+                                &source.history_f32,
+                                block_slices[source_index],
+                                source.gain,
+                                pos,
+                                block_length,
+                            );
+                            let cur_pair = self.current_kernels[source_index].pair();
+                            let left_taps = cur_pair.left_taps_f32();
+                            let right_taps = cur_pair.right_taps_f32();
+                            let start = history_len - (left_taps.len() - 1);
+                            crate::direct_fir::accumulate_contiguous_f32(
+                                left_taps,
+                                right_taps,
+                                &padded[start..],
+                                acc_left,
+                                acc_right,
+                            );
+                        }
                     }
+                    let acc_left = &self.scratch_cur_left[..seg_len];
+                    let acc_right = &self.scratch_cur_right[..seg_len];
                     let mut non_finite = None;
                     for i in 0..seg_len {
                         let offset = pos + i;
@@ -1048,6 +1332,7 @@ impl DynamicBinauralRenderer {
             .all(|(current, target)| current.pair() == target.pair())
         {
             std::mem::swap(&mut self.current_kernels, &mut self.target_kernels);
+            self.fft_tgt_dirty = true;
             self.target_sequence = None;
             self.current_sequence = sequence;
             self.last_applied_update = Some(AppliedBinauralUpdate {
@@ -1066,11 +1351,69 @@ impl DynamicBinauralRenderer {
 
     fn finish_transition(&mut self) {
         std::mem::swap(&mut self.current_kernels, &mut self.target_kernels);
+        std::mem::swap(&mut self.fft_cur, &mut self.fft_tgt);
+        std::mem::swap(&mut self.fft_cur_plan_size, &mut self.fft_tgt_plan_size);
+        std::mem::swap(&mut self.fft_cur_dirty, &mut self.fft_tgt_dirty);
+        self.fft_tgt_dirty = true;
         self.target_sequence = None;
         self.transition_progress = None;
         if let Some(sequence) = self.pending_sequence.take() {
             std::mem::swap(&mut self.target_kernels, &mut self.pending_kernels);
+            std::mem::swap(&mut self.fft_tgt, &mut self.fft_pend);
+            std::mem::swap(&mut self.fft_tgt_plan_size, &mut self.fft_pend_plan_size);
+            std::mem::swap(&mut self.fft_tgt_dirty, &mut self.fft_pend_dirty);
+            self.fft_pend_dirty = true;
             self.target_sequence = Some(sequence);
+        }
+    }
+
+    fn ensure_fft_ready(&mut self, fft_size: usize, need_target: bool) {
+        let plan_mismatch = self
+            .fft_plan
+            .as_ref()
+            .is_none_or(|p| p.fft_size() != fft_size);
+        if plan_mismatch {
+            self.fft_plan = Some(crate::direct_fir::RealFftPlan::new(fft_size));
+            self.fft_ws = crate::direct_fir::FftOverlapSaveWorkspace::new(fft_size);
+        }
+        let plan = self.fft_plan.as_ref().expect("fft plan ready");
+        let n_src = self.sources.len();
+        if self.fft_cur_dirty
+            || self.fft_cur_plan_size != fft_size
+            || self.fft_cur.len() != n_src
+        {
+            self.fft_cur
+                .resize_with(n_src, crate::direct_fir::FftKernelPair::default);
+            for (i, kernel) in self.current_kernels.iter().enumerate() {
+                let pair = kernel.pair();
+                plan.prepare_kernel_pair(
+                    pair.left_taps_f32(),
+                    pair.right_taps_f32(),
+                    &mut self.fft_ws,
+                    &mut self.fft_cur[i],
+                );
+            }
+            self.fft_cur_plan_size = fft_size;
+            self.fft_cur_dirty = false;
+        }
+        if need_target
+            && (self.fft_tgt_dirty
+                || self.fft_tgt_plan_size != fft_size
+                || self.fft_tgt.len() != n_src)
+        {
+            self.fft_tgt
+                .resize_with(n_src, crate::direct_fir::FftKernelPair::default);
+            for (i, kernel) in self.target_kernels.iter().enumerate() {
+                let pair = kernel.pair();
+                plan.prepare_kernel_pair(
+                    pair.left_taps_f32(),
+                    pair.right_taps_f32(),
+                    &mut self.fft_ws,
+                    &mut self.fft_tgt[i],
+                );
+            }
+            self.fft_tgt_plan_size = fft_size;
+            self.fft_tgt_dirty = false;
         }
     }
 
@@ -1089,6 +1432,55 @@ impl DynamicBinauralRenderer {
             sample_index,
         })
     }
+}
+
+const FFT_MIN_TAPS: usize = 64;
+const FFT_MIN_SEG_LEN: usize = 64;
+
+#[inline]
+fn max_kernel_taps(kernels: &[PreparedBinauralKernel]) -> usize {
+    kernels
+        .iter()
+        .map(|k| k.pair().tap_count())
+        .max()
+        .unwrap_or(0)
+}
+
+#[inline]
+fn choose_fft_size(max_taps: usize) -> usize {
+    (max_taps.saturating_mul(2)).next_power_of_two().max(256)
+}
+
+fn fill_fft_hop_f32(
+    buf: &mut [f32],
+    history_f32: &[f32],
+    samples: &[f64],
+    gain: f64,
+    hop_pos: usize,
+    valid: usize,
+    base_shift: usize,
+) -> usize {
+    let history_len = history_f32.len();
+    let from_hist = base_shift.saturating_sub(hop_pos);
+    let sample_start = hop_pos.saturating_sub(base_shift);
+    let sample_slice = &samples[sample_start..hop_pos + valid];
+    let in_len = from_hist + sample_slice.len();
+    if from_hist > 0 {
+        buf[..from_hist].copy_from_slice(&history_f32[history_len - from_hist..]);
+    }
+    if gain == 1.0 {
+        for (dst, &s) in buf[from_hist..in_len].iter_mut().zip(sample_slice) {
+            *dst = s as f32;
+        }
+    } else {
+        for (dst, &s) in buf[from_hist..in_len].iter_mut().zip(sample_slice) {
+            *dst = (s * gain) as f32;
+        }
+    }
+    if in_len < buf.len() {
+        buf[in_len..].fill(0.0);
+    }
+    in_len
 }
 
 fn fill_padded_f32<'a>(
